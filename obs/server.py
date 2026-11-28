@@ -456,16 +456,22 @@ OVERLAY_HTML = r"""<!DOCTYPE html>
     // 渲染点歌板
     const songs = data.songs || {};
     const songPill = document.getElementById("songStatusPill");
-    songPill.textContent = data.listening ? "征集中" : "待机中";
-    songPill.classList.toggle("paused", !data.listening);
+    if (songs.paused) {
+      songPill.textContent = "已暂停";
+      songPill.classList.add("paused");
+    } else {
+      songPill.textContent = data.listening ? "征集中" : "待机中";
+      songPill.classList.toggle("paused", !data.listening);
+    }
 
     const timerEnabled = Boolean(songs.round_timer_enabled);
     document.getElementById("songTimer").textContent = timerEnabled
       ? fmtTime(songs.remaining_seconds)
       : `共 ${songs.count || 0} 首`;
+    const baseRule = songs.rule_summary || "发送「点歌 歌名」即可点歌";
     document.getElementById("songRuleLine").textContent = timerEnabled
-      ? "发送「点歌 歌名」即可点歌 · 60 分钟一榜 · 每人限投 1 票"
-      : "发送「点歌 歌名」即可点歌 · 每人限投 1 票";
+      ? `${baseRule} · 60 分钟一榜`
+      : baseRule;
     document.getElementById("songParticipants").textContent = (songs.participants || 0) + " 人参与";
 
     const items = (songs.items || []).slice(0, MAX_SONGS_SHOWN);
@@ -573,6 +579,10 @@ def _make_handler(state: BoardState):
     return OverlayHandler
 
 
+class _ExclusiveHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = False
+
+
 class ObsOverlayServer:
     """管理 OBS 展示板的本地 HTTP 服务。"""
 
@@ -601,7 +611,7 @@ class ObsOverlayServer:
         for offset in range(MAX_PORT_TRIES):
             candidate = self.preferred_port + offset
             try:
-                self._server = ThreadingHTTPServer((self.host, candidate), handler)
+                self._server = _ExclusiveHTTPServer((self.host, candidate), handler)
                 self.port = self._server.server_address[1]
                 break
             except OSError as exc:

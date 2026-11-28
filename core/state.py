@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Dict, List, Optional, Set, Tuple
 
-from parser.song_parser import SongRequest
+from parser.song_parser import SongRequest, parse
 
 DEFAULT_ROUND_SECONDS = 3600  # 60 分钟一榜
 MAX_SONG_BOARD_ITEMS = 100
@@ -46,6 +46,56 @@ class VoteOption:
     @property
     def votes(self) -> int:
         return len(self.voters)
+
+
+GUARD_LABELS: Dict[int, str] = {
+    3: "舰长",
+    2: "提督",
+    1: "总督",
+}
+
+
+@dataclass(frozen=True)
+class SongRuleConfig:
+    """主播可配置的点歌权限与单人额度规则。"""
+
+    permission_mode: str = "all"  # all | medal | guard | gift | medal_or_guard | gift_or_guard
+    min_medal_level: int = 1
+    require_current_room_medal: bool = False
+    min_guard_level: int = 3  # 3=舰长及以上, 2=提督及以上, 1=总督
+    min_gift_yuan: float = 5.0
+    max_songs_per_user: int = 1  # 0 表示不限次数
+    cooldown_minutes: int = 30  # 0 表示整场累计最多 max_songs_per_user 首
+    admin_exempt: bool = True
+    guard_exempt_quota: bool = False
+    paused: bool = False
+    blocked_users: Tuple[str, ...] = ()
+
+    def summary_text(self) -> str:
+        if self.paused:
+            return "当前已暂停点歌"
+        parts: List[str] = []
+        if self.permission_mode == "all":
+            parts.append("发送「点歌 歌名」即可点歌")
+        elif self.permission_mode == "medal":
+            parts.append(f"粉丝牌 ≥ {self.min_medal_level} 级可点歌")
+        elif self.permission_mode == "guard":
+            gname = GUARD_LABELS.get(self.min_guard_level, "舰长")
+            suffix = "及以上" if self.min_guard_level > 1 else ""
+            parts.append(f"仅{gname}{suffix}可点歌")
+        elif self.permission_mode == "gift":
+            parts.append(f"送出 ≥ ¥{self.min_gift_yuan:g} 礼物解锁 1 次点歌")
+        elif self.permission_mode == "medal_or_guard":
+            parts.append(f"粉丝牌 ≥ {self.min_medal_level} 级或大航海可点歌")
+        elif self.permission_mode == "gift_or_guard":
+            parts.append(f"大航海或送 ≥ ¥{self.min_gift_yuan:g} 礼物可点歌")
+
+        if self.max_songs_per_user > 0:
+            if self.cooldown_minutes > 0:
+                parts.append(f"每 {self.cooldown_minutes} 分钟限 {self.max_songs_per_user} 首")
+            else:
+                parts.append(f"每人限点 {self.max_songs_per_user} 首")
+        return " · ".join(parts)
 
 
 def match_vote_trigger(text: str, triggers: List[str]) -> Optional[int]:
@@ -89,6 +139,11 @@ class BoardState:
         self._song_participants: Set[str] = set()
         self._listening: bool = False
         self.round_timer_enabled: bool = False
+        self.song_rules: SongRuleConfig = SongRuleConfig()
+        self._gift_progress_yuan: Dict[str, float] = {}
+        self._gift_credits: Dict[str, int] = {}
+        self._user_song_times: Dict[str, List[float]] = {}
+        self.last_song_feedback: str = ""
 
         # 投票状态
         self.vote_question: str = "接下来想听什么类型的歌？"
@@ -211,8 +266,152 @@ class BoardState:
         with self._lock:
             self._songs.clear()
             self._song_participants.clear()
+            self._user_song_times.clear()
             self._round_started_at = time.monotonic()
             self._bump()
+
+    def configure_song_rules(self, rules: SongRuleConfig) -> None:
+        with self._lock:
+            self.song_rules = rules
+            self._bump()
+
+    def process_live_event(self, event, current_room_id: str = "") -> Tuple[bool, str]:
+        """处理实时弹幕/礼物事件：累计礼物解锁额度，并按规则校验点歌权限与频率。"""
+        user_name = str(getattr(event, "username", "") or "匿名")
+        uid = str(getattr(event, "uid", "") or "")
+        user_key = uid or user_name
+        event_type = str(getattr(event, "event_type", "danmaku") or "danmaku")
+        gift_yuan = float(getattr(event, "gift_value_yuan", 0.0) or 0.0)
+
+        with self._lock:
+            rules = self.song_rules
+            feedback = ""
+
+            # 1) 礼物 / 上舰 / SC 累计解锁点歌次数
+            if event_type in ("gift", "guard", "superchat") and gift_yuan > 0:
+                threshold = max(0.1, float(rules.min_gift_yuan))
+                prog = self._gift_progress_yuan.get(user_key, 0.0) + gift_yuan
+                granted = 0
+                while prog + 1e-9 >= threshold:
+                    prog -= threshold
+                    granted += 1
+                self._gift_progress_yuan[user_key] = max(0.0, prog)
+                if granted > 0:
+                    self._gift_credits[user_key] = self._gift_credits.get(user_key, 0) + granted
+                    gname = str(getattr(event, "gift_name", "") or "礼物")
+                    feedback = f"🎁 @{user_name} 送出 {gname} (¥{gift_yuan:g})，解锁 {granted} 次点歌"
+                    self.last_song_feedback = feedback
+                    self._bump()
+
+            # 2) 纯礼物/上舰没有文本，直接返回
+            if event_type in ("gift", "guard"):
+                return False, feedback
+
+            # 3) 解析点歌指令
+            req = parse(event)
+            if req is None:
+                return False, feedback
+
+            # 4) 黑名单与暂停检查
+            blocked = {u.strip().lower() for u in rules.blocked_users if u.strip()}
+            if user_name.lower() in blocked:
+                msg = f"🚫 @{user_name} 在屏蔽名单中，已忽略"
+                self.last_song_feedback = msg
+                return False, msg
+
+            if rules.paused:
+                msg = f"⏸️ 已暂停点歌，忽略 @{user_name} 的《{req.song}》"
+                self.last_song_feedback = msg
+                return False, msg
+
+            is_admin = bool(getattr(event, "is_admin", False))
+            exempt_all = is_admin and rules.admin_exempt
+            guard_level = int(getattr(event, "guard_level", 0) or 0)
+            has_guard = 1 <= guard_level <= rules.min_guard_level
+            medal_level = int(getattr(event, "medal_level", 0) or 0)
+            medal_room = str(getattr(event, "medal_room_id", "") or "")
+            has_medal = medal_level >= rules.min_medal_level and (
+                not rules.require_current_room_medal
+                or not current_room_id
+                or medal_room == current_room_id
+            )
+            used_gift_credit = False
+
+            # 5) 权限门槛校验
+            if not exempt_all:
+                mode = rules.permission_mode
+                if mode == "medal" and not has_medal:
+                    msg = f"🚫 @{user_name} 需粉丝牌 ≥ {rules.min_medal_level} 级才能点歌"
+                    self.last_song_feedback = msg
+                    return False, msg
+                if mode == "guard" and not has_guard:
+                    gname = GUARD_LABELS.get(rules.min_guard_level, "舰长")
+                    msg = f"🚫 @{user_name} 仅{gname}及以上可点歌"
+                    self.last_song_feedback = msg
+                    return False, msg
+                if mode == "medal_or_guard" and not (has_medal or has_guard):
+                    msg = f"🚫 @{user_name} 需粉丝牌 ≥ {rules.min_medal_level} 级或大航海才能点歌"
+                    self.last_song_feedback = msg
+                    return False, msg
+                if mode == "gift":
+                    if self._gift_credits.get(user_key, 0) <= 0:
+                        msg = f"🚫 @{user_name} 需先送出 ≥ ¥{rules.min_gift_yuan:g} 礼物解锁点歌"
+                        self.last_song_feedback = msg
+                        return False, msg
+                    used_gift_credit = True
+                if mode == "gift_or_guard" and not has_guard:
+                    if self._gift_credits.get(user_key, 0) <= 0:
+                        msg = f"🚫 @{user_name} 需大航海或送 ≥ ¥{rules.min_gift_yuan:g} 礼物解锁点歌"
+                        self.last_song_feedback = msg
+                        return False, msg
+                    used_gift_credit = True
+
+            # 6) 单人额度 / 冷却校验
+            exempt_quota = exempt_all or (rules.guard_exempt_quota and 1 <= guard_level <= 3)
+            now_mono = time.monotonic()
+            if not exempt_quota and rules.max_songs_per_user > 0:
+                history = self._user_song_times.get(user_key, [])
+                if rules.cooldown_minutes > 0:
+                    window = rules.cooldown_minutes * 60.0
+                    history = [ts for ts in history if now_mono - ts <= window]
+                    self._user_song_times[user_key] = history
+                if len(history) >= rules.max_songs_per_user:
+                    if rules.cooldown_minutes > 0:
+                        msg = f"⏳ @{user_name} 每 {rules.cooldown_minutes} 分钟最多点 {rules.max_songs_per_user} 首"
+                    else:
+                        msg = f"⏳ @{user_name} 本场最多点 {rules.max_songs_per_user} 首"
+                    self.last_song_feedback = msg
+                    return False, msg
+
+            # 7) 写入点歌榜（同人同歌去重不扣额度）
+            key = _normalize_song_key(req.song)
+            if not key:
+                return False, feedback
+            self._song_participants.add(user_name)
+            entry = self._songs.get(key)
+            if entry is None:
+                self._seq += 1
+                self._songs[key] = SongEntry(
+                    key=key,
+                    song=req.song,
+                    requester=user_name,
+                    timestamp=req.timestamp,
+                    voters={user_name},
+                    first_seq=self._seq,
+                )
+                self._trim_songs_locked()
+            elif user_name in entry.voters:
+                return False, f"ℹ️ @{user_name} 已点过《{req.song}》"
+            else:
+                entry.voters.add(user_name)
+
+            self._user_song_times.setdefault(user_key, []).append(now_mono)
+            if used_gift_credit:
+                self._gift_credits[user_key] = max(0, self._gift_credits.get(user_key, 0) - 1)
+            msg = f"🎵 @{user_name} 点歌《{req.song}》成功"
+            self.last_song_feedback = msg
+            self._bump()
+            return True, msg
 
     # --- 弹幕投票操作 --------------------------------------------------------
 
@@ -318,6 +517,8 @@ class BoardState:
                     "participants": len(self._song_participants),
                     "round_timer_enabled": self.round_timer_enabled,
                     "remaining_seconds": remaining,
+                    "rule_summary": self.song_rules.summary_text(),
+                    "paused": self.song_rules.paused,
                 },
                 "vote": {
                     "active": self.vote_active,

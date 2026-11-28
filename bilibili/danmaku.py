@@ -57,11 +57,19 @@ class DanmakuError(RuntimeError):
 
 @dataclass(frozen=True)
 class Danmaku:
-    """统一后的弹幕结构。"""
+    """统一后的弹幕 / 礼物事件结构。"""
 
     username: str
     text: str
     timestamp: datetime
+    uid: str = ""
+    medal_level: int = 0
+    medal_room_id: str = ""
+    guard_level: int = 0
+    is_admin: bool = False
+    event_type: str = "danmaku"  # "danmaku" | "gift" | "guard" | "superchat"
+    gift_value_yuan: float = 0.0
+    gift_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -115,6 +123,14 @@ def buvid_from_cookie(cookie: str) -> str:
         if name.lower() == "buvid3":
             return value.strip()
     return ""
+
+
+def uid_from_cookie(cookie: str) -> int:
+    for part in str(cookie or "").split(";"):
+        name, _, value = part.strip().partition("=")
+        if name == "DedeUserID" and value.strip().isdigit():
+            return int(value.strip())
+    return 0
 
 
 def fetch_conn_info(room_id: str, cookie: str = "") -> ConnInfo:
@@ -289,11 +305,111 @@ def to_danmaku(payload: dict) -> Optional[Danmaku]:
     if not text.strip():
         return None
     username = ""
-    if isinstance(info[2], list) and len(info[2]) > 1 and isinstance(info[2][1], str):
-        username = info[2][1]
+    uid = ""
+    is_admin = False
+    if isinstance(info[2], list):
+        if len(info[2]) > 0 and info[2][0] is not None:
+            uid = str(info[2][0])
+        if len(info[2]) > 1 and isinstance(info[2][1], str):
+            username = info[2][1]
+        if len(info[2]) > 2:
+            is_admin = bool(info[2][2])
+
+    medal_level = 0
+    medal_room_id = ""
+    if len(info) > 3 and isinstance(info[3], list) and len(info[3]) > 0:
+        if isinstance(info[3][0], int):
+            medal_level = info[3][0]
+        if len(info[3]) > 3 and info[3][3] is not None:
+            medal_room_id = str(info[3][3])
+
+    guard_level = 0
+    if len(info) > 7 and isinstance(info[7], int):
+        guard_level = info[7]
+
     moment = _message_time(info)
     stamp = datetime.fromtimestamp(moment / 1000) if moment else datetime.now()
-    return Danmaku(username=username or "匿名", text=text.strip(), timestamp=stamp)
+    return Danmaku(
+        username=username or "匿名",
+        text=text.strip(),
+        timestamp=stamp,
+        uid=uid,
+        medal_level=medal_level,
+        medal_room_id=medal_room_id,
+        guard_level=guard_level,
+        is_admin=is_admin,
+        event_type="danmaku",
+    )
+
+
+def to_live_event(payload: dict) -> Optional[Danmaku]:
+    """解析弹幕、礼物、上舰与醒目留言事件，统一为 Danmaku 结构。"""
+    cmd = str(payload.get("cmd") or "")
+    if cmd == "DANMU_MSG":
+        return to_danmaku(payload)
+
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return None
+
+    if cmd == "SEND_GIFT":
+        uname = str(data.get("uname") or "匿名")
+        uid = str(data.get("uid") or "")
+        gift_name = str(data.get("giftName") or "礼物")
+        coin_type = str(data.get("coin_type") or "")
+        total_coin = data.get("total_coin") or 0
+        yuan = (float(total_coin) / 1000.0) if coin_type == "gold" else 0.0
+        ts = data.get("timestamp")
+        stamp = datetime.fromtimestamp(ts) if isinstance(ts, (int, float)) and ts > 0 else datetime.now()
+        return Danmaku(
+            username=uname,
+            text="",
+            timestamp=stamp,
+            uid=uid,
+            event_type="gift",
+            gift_value_yuan=yuan,
+            gift_name=gift_name,
+        )
+
+    if cmd == "GUARD_BUY":
+        uname = str(data.get("username") or "匿名")
+        uid = str(data.get("uid") or "")
+        guard_level = int(data.get("guard_level") or 3)
+        gift_name = str(data.get("gift_name") or "舰长")
+        price = data.get("price") or 0
+        yuan = float(price) / 1000.0
+        ts = data.get("start_time")
+        stamp = datetime.fromtimestamp(ts) if isinstance(ts, (int, float)) and ts > 0 else datetime.now()
+        return Danmaku(
+            username=uname,
+            text="",
+            timestamp=stamp,
+            uid=uid,
+            guard_level=guard_level,
+            event_type="guard",
+            gift_value_yuan=yuan,
+            gift_name=gift_name,
+        )
+
+    if cmd == "SUPER_CHAT_MESSAGE":
+        user_info = data.get("user_info") or {}
+        uname = str(user_info.get("uname") or "匿名")
+        uid = str(data.get("uid") or "")
+        price = float(data.get("price") or 0.0)
+        message = str(data.get("message") or "").strip()
+        ts = data.get("ts")
+        stamp = datetime.fromtimestamp(ts) if isinstance(ts, (int, float)) and ts > 0 else datetime.now()
+        return Danmaku(
+            username=uname,
+            text=message,
+            timestamp=stamp,
+            uid=uid,
+            event_type="superchat",
+            gift_value_yuan=price,
+            gift_name=f"SC ¥{price:g}",
+        )
+
+    return None
 
 
 class DanmakuStream:
@@ -323,7 +439,8 @@ class DanmakuStream:
         info = fetch_conn_info(self.room_id, self.cookie)
         self._say(f"已取到聊天 token（{info.origin}），正在连接…")
         buvid = buvid_from_cookie(self.cookie) if self.cookie else mint_buvid()
-        auth = {"uid": 0, "roomid": int(self.room_id), "protover": 2, "platform": "web",
+        uid = uid_from_cookie(self.cookie) if self.cookie else 0
+        auth = {"uid": uid, "roomid": int(self.room_id), "protover": 2, "platform": "web",
                 "type": 2, "key": info.token}
         if buvid:
             auth["buvid"] = buvid
@@ -397,7 +514,7 @@ class DanmakuStream:
                                 raise DanmakuError(refusal)
                         elif op == OP_MESSAGE:
                             for item in self._json_items(body):
-                                message = to_danmaku(item)
+                                message = to_live_event(item)
                                 if message is not None:
                                     yield message
                         elif op == OP_HEARTBEAT_REPLY:

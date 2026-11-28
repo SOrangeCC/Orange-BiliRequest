@@ -14,21 +14,31 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDoubleSpinBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLayout,
     QLabel,
     QLineEdit,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from bilibili.danmaku import DanmakuStream
-from core.state import BoardState
+from bilibili.cookie_helper import (
+    has_login_cookie,
+    parse_cookie_text,
+    try_extract_browser_cookie,
+)
+from bilibili.danmaku import DanmakuStream, uid_from_cookie
+from core.state import BoardState, SongRuleConfig
 from obs.server import ObsOverlayServer
 from parser.song_parser import SongRequest, parse
 
@@ -65,9 +75,25 @@ class Scheme:
     def qss(self) -> str:
         return f"""
 QWidget {{ color: {self.on_surface}; font-family: {FONT_FAMILY}; font-size: 14px; }}
-#root {{ background: {self.window}; }}
+#root, QDialog {{ background: {self.window}; }}
 QLabel {{ background: transparent; }}
-QCheckBox {{ background: transparent; spacing: 8px; color: {self.on_surface}; }}
+QCheckBox {{ background: transparent; spacing: 6px; color: {self.on_surface}; font-size: 13px; }}
+QSpinBox, QDoubleSpinBox {{
+    background: {self.field};
+    color: {self.on_surface};
+    border: 1px solid {self.outline};
+    border-radius: 12px;
+    padding: 5px 10px;
+    font-size: 13px;
+}}
+QPlainTextEdit {{
+    background: {self.field};
+    color: {self.on_surface};
+    border: 1px solid {self.outline};
+    border-radius: 14px;
+    padding: 8px 12px;
+    font-size: 13px;
+}}
 #appBar, #obsBar, #sectionCard {{
     background: {self.app_bar};
     border: 1px solid {self.card_border};
@@ -328,6 +354,115 @@ class VoteResultCard(QFrame):
         outer.addWidget(bar)
 
 
+class CookieDialog(QDialog):
+    """B 站 Cookie 上传 / 导入 / 自动提取对话框（仅存内存，不落盘）。"""
+
+    def __init__(self, current_cookie: str, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setWindowTitle("B 站登录态 / Cookie 设置")
+        self.resize(500, 340)
+        self.result_cookie = current_cookie
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+
+        hint = QLabel(
+            "说明：匿名模式已可通过 Laplace 通道抓弹幕；若需走 B 站官方接口或防止匿名被限流，"
+            "可在此导入 Cookie（仅保存在内存中，绝不写入本地文件）。"
+        )
+        hint.setObjectName("statusLabel")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.editor = QPlainTextEdit(current_cookie)
+        self.editor.setPlaceholderText(
+            "粘贴 Cookie 字符串（如 SESSDATA=...; buvid3=...; DedeUserID=...）\n"
+            "或直接粘贴 cookies.txt 内容"
+        )
+        layout.addWidget(self.editor, 1)
+
+        self.msg_label = QLabel(self._status_text(current_cookie))
+        self.msg_label.setObjectName("statusLabel")
+        self.msg_label.setWordWrap(True)
+        layout.addWidget(self.msg_label)
+
+        tools_row = QHBoxLayout()
+        import_btn = QPushButton("📂 导入 cookies.txt")
+        import_btn.setObjectName("tonalButton")
+        import_btn.setCursor(Qt.PointingHandCursor)
+        import_btn.clicked.connect(self._import_file)
+
+        auto_btn = QPushButton("🔍 自动提取浏览器")
+        auto_btn.setObjectName("tonalButton")
+        auto_btn.setCursor(Qt.PointingHandCursor)
+        auto_btn.clicked.connect(self._auto_extract)
+
+        clear_btn = QPushButton("清空")
+        clear_btn.setObjectName("textButton")
+        clear_btn.setCursor(Qt.PointingHandCursor)
+        clear_btn.clicked.connect(self._clear)
+
+        tools_row.addWidget(import_btn)
+        tools_row.addWidget(auto_btn)
+        tools_row.addStretch(1)
+        tools_row.addWidget(clear_btn)
+        layout.addLayout(tools_row)
+
+        act_row = QHBoxLayout()
+        cancel_btn = QPushButton("取消")
+        cancel_btn.setObjectName("textButton")
+        cancel_btn.clicked.connect(self.reject)
+
+        save_btn = QPushButton("保存使用")
+        save_btn.setObjectName("filledButton")
+        save_btn.clicked.connect(self._save)
+
+        act_row.addStretch(1)
+        act_row.addWidget(cancel_btn)
+        act_row.addWidget(save_btn)
+        layout.addLayout(act_row)
+
+    @staticmethod
+    def _status_text(cookie: str) -> str:
+        if has_login_cookie(cookie):
+            uid = uid_from_cookie(cookie)
+            return f"✅ 已检测到有效 SESSDATA" + (f"（UID: {uid}）" if uid else "")
+        if cookie.strip():
+            return "⚠️ 当前文本未包含 SESSDATA，将回退为匿名通道"
+        return "当前未设置 Cookie（使用 Laplace 匿名通道）"
+
+    def _import_file(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, "选择 Cookie 文件", "", "Text / Cookies (*.txt);;All Files (*)"
+        )
+        if not file_path:
+            return
+        try:
+            raw = Path(file_path).read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            self.msg_label.setText(f"读取失败：{exc}")
+            return
+        parsed = parse_cookie_text(raw)
+        if parsed:
+            self.editor.setPlainText(parsed)
+        self.msg_label.setText(self._status_text(parsed))
+
+    def _auto_extract(self) -> None:
+        cookie, msg = try_extract_browser_cookie()
+        if cookie:
+            self.editor.setPlainText(cookie)
+        self.msg_label.setText(msg)
+
+    def _clear(self) -> None:
+        self.editor.clear()
+        self.msg_label.setText(self._status_text(""))
+
+    def _save(self) -> None:
+        self.result_cookie = parse_cookie_text(self.editor.toPlainText())
+        self.accept()
+
+
 class ListenerThread(QThread):
     """收弹幕 -> 通知主窗口（由主窗口同时分发给点歌与投票）。"""
 
@@ -421,6 +556,12 @@ class SongDisplayWindow(QWidget):
         titles.addWidget(title)
         titles.addWidget(self.subtitle)
 
+        self.cookie_button = QPushButton()
+        self.cookie_button.setObjectName("textButton")
+        self.cookie_button.setCursor(Qt.PointingHandCursor)
+        self.cookie_button.clicked.connect(self._open_cookie_dialog)
+        self._sync_cookie_button()
+
         self.theme_button = QPushButton()
         self.theme_button.setObjectName("textButton")
         self.theme_button.setCursor(Qt.PointingHandCursor)
@@ -428,6 +569,7 @@ class SongDisplayWindow(QWidget):
 
         bar_layout.addWidget(icon)
         bar_layout.addLayout(titles, 1)
+        bar_layout.addWidget(self.cookie_button)
         bar_layout.addWidget(self.theme_button)
         root.addWidget(bar)
 
@@ -546,6 +688,13 @@ class SongDisplayWindow(QWidget):
         self.round_timer_check = QCheckBox("60分钟一榜")
         self.round_timer_check.setChecked(False)
         self.round_timer_check.toggled.connect(self.state.set_round_timer_enabled)
+
+        self.rules_toggle_btn = QPushButton("⚙️ 点歌规则")
+        self.rules_toggle_btn.setObjectName("textButton")
+        self.rules_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.rules_toggle_btn.setCheckable(True)
+        self.rules_toggle_btn.toggled.connect(self._toggle_rules_panel)
+
         self.song_count_label = QLabel("0 首 · 0 人参与")
         self.song_count_label.setObjectName("statusLabel")
         clear_btn = QPushButton("清空列表")
@@ -554,10 +703,120 @@ class SongDisplayWindow(QWidget):
         clear_btn.clicked.connect(self.clear_list)
         heading_row.addWidget(heading)
         heading_row.addWidget(self.round_timer_check)
+        heading_row.addWidget(self.rules_toggle_btn)
         heading_row.addStretch(1)
         heading_row.addWidget(self.song_count_label)
         heading_row.addWidget(clear_btn)
         layout.addLayout(heading_row)
+
+        # 可折叠的点歌权限与额度设置卡片
+        self.rules_card = QFrame()
+        self.rules_card.setObjectName("sectionCard")
+        self.rules_card.setVisible(False)
+        rc_layout = QVBoxLayout(self.rules_card)
+        rc_layout.setContentsMargins(14, 12, 14, 12)
+        rc_layout.setSpacing(8)
+
+        r1 = QHBoxLayout()
+        r1.setSpacing(8)
+        r1.addWidget(QLabel("点歌权限："))
+        self.perm_mode_combo = QComboBox()
+        self.perm_mode_combo.setObjectName("comboBox")
+        self.perm_mode_combo.addItem("全员开放", "all")
+        self.perm_mode_combo.addItem("粉丝牌等级", "medal")
+        self.perm_mode_combo.addItem("仅大航海(舰长)", "guard")
+        self.perm_mode_combo.addItem("礼物价值解锁", "gift")
+        self.perm_mode_combo.addItem("粉丝牌或大航海", "medal_or_guard")
+        self.perm_mode_combo.addItem("礼物或大航海", "gift_or_guard")
+        self.perm_mode_combo.currentIndexChanged.connect(self._on_song_rule_changed)
+
+        self.medal_spin = QSpinBox()
+        self.medal_spin.setRange(1, 40)
+        self.medal_spin.setValue(1)
+        self.medal_spin.setPrefix("≥ ")
+        self.medal_spin.setSuffix(" 级")
+        self.medal_spin.valueChanged.connect(self._on_song_rule_changed)
+
+        self.guard_combo = QComboBox()
+        self.guard_combo.setObjectName("comboBox")
+        self.guard_combo.addItem("舰长及以上", 3)
+        self.guard_combo.addItem("提督及以上", 2)
+        self.guard_combo.addItem("仅总督", 1)
+        self.guard_combo.currentIndexChanged.connect(self._on_song_rule_changed)
+
+        self.gift_spin = QDoubleSpinBox()
+        self.gift_spin.setRange(0.1, 9999.0)
+        self.gift_spin.setDecimals(1)
+        self.gift_spin.setSingleStep(1.0)
+        self.gift_spin.setValue(5.0)
+        self.gift_spin.setPrefix("≥ ¥")
+        self.gift_spin.valueChanged.connect(self._on_song_rule_changed)
+
+        self.room_medal_check = QCheckBox("仅本房牌子")
+        self.room_medal_check.toggled.connect(self._on_song_rule_changed)
+
+        r1.addWidget(self.perm_mode_combo)
+        r1.addWidget(self.medal_spin)
+        r1.addWidget(self.guard_combo)
+        r1.addWidget(self.gift_spin)
+        r1.addWidget(self.room_medal_check)
+        r1.addStretch(1)
+        rc_layout.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        r2.setSpacing(8)
+        r2.addWidget(QLabel("单人额度：每"))
+        self.cooldown_spin = QSpinBox()
+        self.cooldown_spin.setRange(0, 1440)
+        self.cooldown_spin.setValue(30)
+        self.cooldown_spin.setSuffix(" 分钟")
+        self.cooldown_spin.setToolTip("设为 0 表示整场累计限制")
+        self.cooldown_spin.valueChanged.connect(self._on_song_rule_changed)
+
+        r2.addWidget(self.cooldown_spin)
+        r2.addWidget(QLabel("最多"))
+        self.quota_spin = QSpinBox()
+        self.quota_spin.setRange(0, 99)
+        self.quota_spin.setValue(1)
+        self.quota_spin.setSuffix(" 首")
+        self.quota_spin.setToolTip("设为 0 表示不限次数")
+        self.quota_spin.valueChanged.connect(self._on_song_rule_changed)
+
+        self.admin_exempt_check = QCheckBox("房管免限")
+        self.admin_exempt_check.setChecked(True)
+        self.admin_exempt_check.toggled.connect(self._on_song_rule_changed)
+
+        self.guard_exempt_check = QCheckBox("大航海免CD")
+        self.guard_exempt_check.toggled.connect(self._on_song_rule_changed)
+
+        self.pause_songs_check = QCheckBox("暂停点歌")
+        self.pause_songs_check.toggled.connect(self._on_song_rule_changed)
+
+        r2.addWidget(self.quota_spin)
+        r2.addWidget(self.admin_exempt_check)
+        r2.addWidget(self.guard_exempt_check)
+        r2.addWidget(self.pause_songs_check)
+        r2.addStretch(1)
+        rc_layout.addLayout(r2)
+
+        r3 = QHBoxLayout()
+        r3.setSpacing(8)
+        r3.addWidget(QLabel("黑名单："))
+        self.blocked_users_edit = QLineEdit()
+        self.blocked_users_edit.setObjectName("inputField")
+        self.blocked_users_edit.setPlaceholderText("可选：屏蔽用户名，英文逗号分隔")
+        self.blocked_users_edit.textChanged.connect(self._on_song_rule_changed)
+        r3.addWidget(self.blocked_users_edit, 1)
+        rc_layout.addLayout(r3)
+
+        layout.addWidget(self.rules_card)
+
+        self.song_feedback_label = QLabel(self.state.song_rules.summary_text())
+        self.song_feedback_label.setObjectName("statusLabel")
+        self.song_feedback_label.setWordWrap(True)
+        layout.addWidget(self.song_feedback_label)
+
+        self._sync_rule_threshold_visibility()
 
         self.song_scroll = QScrollArea()
         self.song_scroll.setWidgetResizable(True)
@@ -776,11 +1035,65 @@ class SongDisplayWindow(QWidget):
         )
 
     def _on_danmaku_received(self, danmaku) -> None:
-        req = parse(danmaku)
-        if req is not None and self.state.add_song_request(req):
+        room_id = self.room_input.text().strip()
+        accepted, feedback = self.state.process_live_event(danmaku, current_room_id=room_id)
+        if accepted:
             self._refresh_songs_ui()
+        if feedback:
+            self.song_feedback_label.setText(feedback)
         if self.state.process_vote_danmaku(danmaku) is not None:
             self._refresh_vote_results_ui()
+
+    # --- Cookie 与点歌规则 ---------------------------------------------------
+
+    def _sync_cookie_button(self) -> None:
+        if has_login_cookie(self.cookie):
+            self.cookie_button.setText("🔑 已登录")
+        else:
+            self.cookie_button.setText("🔑 Cookie")
+
+    def _open_cookie_dialog(self) -> None:
+        dlg = CookieDialog(self.cookie, self)
+        if dlg.exec() == QDialog.Accepted:
+            self.cookie = dlg.result_cookie
+            self._sync_cookie_button()
+            self.status_label.setText(
+                "已更新 Cookie（下次开始监听生效）" if self.cookie else "已清空 Cookie（使用匿名通道）"
+            )
+
+    def _toggle_rules_panel(self, visible: bool) -> None:
+        self.rules_card.setVisible(visible)
+
+    def _sync_rule_threshold_visibility(self) -> None:
+        mode = self.perm_mode_combo.currentData() or "all"
+        show_medal = mode in ("medal", "medal_or_guard")
+        show_guard = mode in ("guard", "medal_or_guard", "gift_or_guard")
+        show_gift = mode in ("gift", "gift_or_guard")
+        self.medal_spin.setVisible(show_medal)
+        self.room_medal_check.setVisible(show_medal)
+        self.guard_combo.setVisible(show_guard)
+        self.gift_spin.setVisible(show_gift)
+
+    def _on_song_rule_changed(self) -> None:
+        self._sync_rule_threshold_visibility()
+        blocked = tuple(
+            u.strip() for u in self.blocked_users_edit.text().split(",") if u.strip()
+        )
+        rules = SongRuleConfig(
+            permission_mode=self.perm_mode_combo.currentData() or "all",
+            min_medal_level=self.medal_spin.value(),
+            require_current_room_medal=self.room_medal_check.isChecked(),
+            min_guard_level=int(self.guard_combo.currentData() or 3),
+            min_gift_yuan=float(self.gift_spin.value()),
+            max_songs_per_user=self.quota_spin.value(),
+            cooldown_minutes=self.cooldown_spin.value(),
+            admin_exempt=self.admin_exempt_check.isChecked(),
+            guard_exempt_quota=self.guard_exempt_check.isChecked(),
+            paused=self.pause_songs_check.isChecked(),
+            blocked_users=blocked,
+        )
+        self.state.configure_song_rules(rules)
+        self.song_feedback_label.setText(rules.summary_text())
 
     # --- 点歌管理 ------------------------------------------------------------
 
