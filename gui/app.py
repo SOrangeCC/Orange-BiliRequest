@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from PySide6.QtCore import Qt, QThread, QUrl, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -39,10 +39,11 @@ from bilibili.cookie_helper import (
 )
 from bilibili.danmaku import DanmakuStream, uid_from_cookie
 from core.state import BoardState, SongRuleConfig
+from core.updater import APP_VERSION, UpdateInfo, check_for_updates
 from obs.server import ObsOverlayServer
 from parser.song_parser import SongRequest, parse
 
-FONT_FAMILY = '"PingFang SC", "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", sans-serif'
+FONT_FAMILY = '"PingFang SC", "Segoe UI Variable", "Microsoft YaHei UI", "Segoe UI", sans-serif'
 MAX_VOTE_OPTIONS = 10
 MIN_VOTE_OPTIONS = 2
 
@@ -74,7 +75,7 @@ class Scheme:
 
     def qss(self) -> str:
         return f"""
-QWidget {{ color: {self.on_surface}; font-family: {FONT_FAMILY}; font-size: 14px; }}
+QWidget {{ color: {self.on_surface}; font-family: {FONT_FAMILY}; font-size: 13px; }}
 #root, QDialog {{ background: {self.window}; }}
 QLabel {{ background: transparent; }}
 QCheckBox {{ background: transparent; spacing: 6px; color: {self.on_surface}; font-size: 13px; }}
@@ -82,9 +83,42 @@ QSpinBox, QDoubleSpinBox {{
     background: {self.field};
     color: {self.on_surface};
     border: 1px solid {self.outline};
-    border-radius: 12px;
-    padding: 5px 10px;
+    border-radius: 14px;
+    padding: 5px 28px 5px 12px;
+    min-height: 20px;
     font-size: 13px;
+}}
+QSpinBox:hover, QDoubleSpinBox:hover {{ border: 1px solid {self.primary}; }}
+QSpinBox:focus, QDoubleSpinBox:focus {{ border: 2px solid {self.primary}; }}
+QSpinBox::up-button, QDoubleSpinBox::up-button {{
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 24px;
+    border: none;
+    border-top-right-radius: 14px;
+    background: transparent;
+}}
+QSpinBox::down-button, QDoubleSpinBox::down-button {{
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 24px;
+    border: none;
+    border-bottom-right-radius: 14px;
+    background: transparent;
+}}
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {{
+    background: {self.primary_container};
+}}
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
+    image: url("{resource("chevron_up.svg").as_posix()}");
+    width: 10px;
+    height: 10px;
+}}
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
+    image: url("{resource("chevron_down.svg").as_posix()}");
+    width: 10px;
+    height: 10px;
 }}
 QPlainTextEdit {{
     background: {self.field};
@@ -99,16 +133,26 @@ QPlainTextEdit {{
     border: 1px solid {self.card_border};
     border-radius: 20px;
 }}
+#updateBar {{
+    background: {self.primary_container};
+    border: 1px solid {self.card_border};
+    border-radius: 16px;
+}}
+#updateText {{
+    color: {self.on_primary_container};
+    font-size: 13px;
+    font-weight: 600;
+}}
 #appIcon {{ font-size: 26px; }}
-#appTitle {{ font-size: 20px; font-weight: 700; color: {self.on_surface}; }}
-#appSubtitle {{ font-size: 13px; color: {self.on_surface_variant}; }}
+#appTitle {{ font-size: 19px; font-weight: 700; color: {self.on_surface}; }}
+#appSubtitle {{ font-size: 12px; color: {self.on_surface_variant}; }}
 #roomIdField, #inputField {{
     background: {self.field};
     color: {self.on_surface};
     border: 1px solid {self.outline};
     border-radius: 16px;
     padding: 8px 14px;
-    font-size: 14px;
+    font-size: 13px;
 }}
 #roomIdField:focus, #inputField:focus {{ border: 2px solid {self.primary}; }}
 #comboBox {{
@@ -188,13 +232,13 @@ QPlainTextEdit {{
     color: {self.on_primary};
     border: 1px solid {self.primary};
 }}
-#listHeading {{ font-size: 15px; font-weight: 700; color: {self.on_surface}; }}
+#listHeading {{ font-size: 14px; font-weight: 600; color: {self.on_surface}; }}
 #songCard, #voteRowCard {{
     background: {self.card};
     border: 1px solid {self.card_border};
     border-radius: 16px;
 }}
-#songName {{ font-size: 16px; font-weight: 700; color: {self.on_surface}; }}
+#songName {{ font-size: 15px; font-weight: 600; color: {self.on_surface}; }}
 #songMeta {{ font-size: 12px; color: {self.on_surface_variant}; }}
 #songIndex {{
     font-size: 12px;
@@ -505,16 +549,32 @@ class ListenerThread(QThread):
         self.stop_event.set()
 
 
+class UpdateCheckThread(QThread):
+    """后台异步检查 GitHub Release 新版本，不阻塞界面。"""
+
+    checked = Signal(object, bool)
+
+    def __init__(self, manual: bool = False, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.manual = manual
+
+    def run(self) -> None:
+        info = check_for_updates(APP_VERSION)
+        self.checked.emit(info, self.manual)
+
+
 class SongDisplayWindow(QWidget):
     def __init__(self, room_id: str = "", dark: Optional[bool] = None,
-                 cookie: str = "", messages=None):
+                 cookie: str = "", messages=None, auto_check_update: bool = True):
         super().__init__()
         self.setObjectName("root")
         self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setWindowTitle("Orange BiliRequest")
+        self.setWindowTitle(f"Orange BiliRequest v{APP_VERSION}")
         self.resize(620, 820)
 
         self.thread: Optional[ListenerThread] = None
+        self._update_thread: Optional[UpdateCheckThread] = None
+        self._latest_update: Optional[UpdateInfo] = None
         self.dark = _guess_dark() if dark is None else dark
         self.cookie = cookie
         self.messages = messages
@@ -556,6 +616,12 @@ class SongDisplayWindow(QWidget):
         titles.addWidget(title)
         titles.addWidget(self.subtitle)
 
+        self.update_button = QPushButton(f"🔄 v{APP_VERSION}")
+        self.update_button.setObjectName("textButton")
+        self.update_button.setToolTip("检查新版本")
+        self.update_button.setCursor(Qt.PointingHandCursor)
+        self.update_button.clicked.connect(lambda: self.check_updates(manual=True))
+
         self.cookie_button = QPushButton()
         self.cookie_button.setObjectName("textButton")
         self.cookie_button.setCursor(Qt.PointingHandCursor)
@@ -569,9 +635,39 @@ class SongDisplayWindow(QWidget):
 
         bar_layout.addWidget(icon)
         bar_layout.addLayout(titles, 1)
+        bar_layout.addWidget(self.update_button)
         bar_layout.addWidget(self.cookie_button)
         bar_layout.addWidget(self.theme_button)
         root.addWidget(bar)
+
+        # 1.5 新版本提醒横幅（默认隐藏）
+        self.update_bar = QFrame()
+        self.update_bar.setObjectName("updateBar")
+        self.update_bar.setVisible(False)
+        ub_layout = QHBoxLayout(self.update_bar)
+        ub_layout.setContentsMargins(14, 8, 12, 8)
+        ub_layout.setSpacing(8)
+        self.update_label = QLabel()
+        self.update_label.setObjectName("updateText")
+        self.update_label.setWordWrap(True)
+        self.update_download_btn = QPushButton("下载更新")
+        self.update_download_btn.setObjectName("smallButton")
+        self.update_download_btn.setCursor(Qt.PointingHandCursor)
+        self.update_download_btn.clicked.connect(self._open_update_download)
+        self.update_notes_btn = QPushButton("发布页")
+        self.update_notes_btn.setObjectName("textButton")
+        self.update_notes_btn.setCursor(Qt.PointingHandCursor)
+        self.update_notes_btn.clicked.connect(self._open_update_release_page)
+        close_ub_btn = QPushButton("×")
+        close_ub_btn.setObjectName("textButton")
+        close_ub_btn.setFixedWidth(30)
+        close_ub_btn.setCursor(Qt.PointingHandCursor)
+        close_ub_btn.clicked.connect(self.update_bar.hide)
+        ub_layout.addWidget(self.update_label, 1)
+        ub_layout.addWidget(self.update_download_btn)
+        ub_layout.addWidget(self.update_notes_btn)
+        ub_layout.addWidget(close_ub_btn)
+        root.addWidget(self.update_bar)
 
         # 2. 房间号与监听控制
         controls = QHBoxLayout()
@@ -673,6 +769,9 @@ class SongDisplayWindow(QWidget):
         self._refresh_songs_ui()
         self._refresh_vote_results_ui()
         self.apply_theme()
+
+        if auto_check_update and self.messages is None:
+            QTimer.singleShot(1200, lambda: self.check_updates(manual=False))
 
     # --- 页面构建 ------------------------------------------------------------
 
@@ -1205,8 +1304,49 @@ class SongDisplayWindow(QWidget):
         for idx, opt in enumerate(vote["options"]):
             self.vote_results_layout.insertWidget(idx, VoteResultCard(opt))
 
+    # --- 自动检查更新 --------------------------------------------------------
+
+    def check_updates(self, manual: bool = False) -> None:
+        if self._update_thread is not None and self._update_thread.isRunning():
+            return
+        if manual:
+            self.update_button.setEnabled(False)
+            self.status_label.setText("正在检查新版本…")
+        self._update_thread = UpdateCheckThread(manual=manual, parent=self)
+        self._update_thread.checked.connect(self._on_update_checked)
+        self._update_thread.finished.connect(self._on_update_thread_finished)
+        self._update_thread.start()
+
+    def _on_update_checked(self, info: UpdateInfo, manual: bool) -> None:
+        self._latest_update = info
+        if info.error:
+            if manual:
+                self.status_label.setText(f"检查更新失败：{info.error}")
+            return
+        if info.has_update:
+            self.update_label.setText(f"✨ 发现新版本 v{info.latest_version}（当前 v{info.current_version}）")
+            self.update_bar.show()
+            if manual:
+                self.status_label.setText(f"发现新版本 v{info.latest_version}")
+        elif manual:
+            self.status_label.setText(f"当前已是最新版本 v{info.current_version}")
+
+    def _on_update_thread_finished(self) -> None:
+        self.update_button.setEnabled(True)
+        self._update_thread = None
+
+    def _open_update_download(self) -> None:
+        if self._latest_update is not None:
+            QDesktopServices.openUrl(QUrl(self._latest_update.download_url))
+
+    def _open_update_release_page(self) -> None:
+        if self._latest_update is not None:
+            QDesktopServices.openUrl(QUrl(self._latest_update.release_url))
+
     def closeEvent(self, event) -> None:
         self.stop_listening()
+        if self._update_thread is not None and self._update_thread.isRunning():
+            self._update_thread.wait(2000)
         self.obs_server.stop()
         super().closeEvent(event)
 
@@ -1235,7 +1375,9 @@ def run(room_id: str = "", dark: Optional[bool] = None, cookie: str = "",
     app = QApplication.instance() or QApplication([])
     app.setApplicationName("Orange BiliRequest")
     default_font = "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI"
-    app.setFont(QFont(default_font, 10))
+    font = QFont(default_font, 10)
+    font.setStyleStrategy(QFont.PreferAntialias)
+    app.setFont(font)
     window = build_window(room_id, dark, cookie, messages)
     window.show()
     return app.exec()
